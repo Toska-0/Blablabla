@@ -1,0 +1,553 @@
+# Message Stats v1.1.0
+from base_plugin import AppEvent, BasePlugin, HookResult, MenuItemData, MenuItemType
+from client_utils import get_last_fragment, get_messages_controller
+from android_utils import run_on_ui_thread
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Selector, Switch, Text
+
+from android.graphics import Typeface
+from android.view import Gravity
+from android.widget import LinearLayout, ScrollView, TextView
+from org.telegram.messenger import AndroidUtilities
+from org.telegram.ui.ActionBar import Theme
+
+import json
+import time
+
+__id__ = "message_stats"
+__name__ = "Message Stats"
+__description__ = (
+    "Считает отправленные сообщения по типам (текст, фото, видео, голосовые, кружки, файлы, стикеры) "
+    "за день, неделю, месяц, год и за всё время. При наступлении нового месяца или года предлагает "
+    "посмотреть статистику за прошедший период. Плашки-итоги показываются сами."
+)
+__author__ = "vibe"
+__version__ = "1.1.0"
+__icon__ = "exteraPlugins/7"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.5.0"
+__category__ = "tools"
+
+MAX_DAYS = 400
+MILESTONES = [0, 10, 25, 50, 100]
+MONTHS_RU = [
+    "январь", "февраль", "март", "апрель", "май", "июнь",
+    "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
+]
+TYPE_NAMES = {
+    "text": "Текстовые",
+    "photo": "Фото",
+    "video": "Видео",
+    "voice": "Голосовые",
+    "circle": "Кружки",
+    "sticker": "Стикеры",
+    "gif": "GIF",
+    "music": "Музыка",
+    "file": "Файлы",
+    "poll": "Опросы",
+    "other": "Другое",
+}
+TYPE_ORDER = [
+    "text", "photo", "video", "voice", "circle", "sticker", "gif", "music", "file", "poll", "other",
+]
+
+
+def dp(v):
+    return AndroidUtilities.dp(v)
+
+
+def safe_text(s, fallback=""):
+    if s is None:
+        return fallback
+    s = str(s).strip()
+    return s if s else fallback
+
+
+def today_key():
+    return time.strftime("%Y-%m-%d")
+
+
+def previous_month(month_key):
+    year = int(month_key[:4])
+    month = int(month_key[5:7])
+    month -= 1
+    if month == 0:
+        month = 12
+        year -= 1
+    return "%04d-%02d" % (year, month)
+
+
+def month_label(month_key):
+    return "%s %s" % (MONTHS_RU[int(month_key[5:7]) - 1], month_key[:4])
+
+
+class MessageStatsPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self._menu_item_id = None
+        self._summary_day = None
+        self._asked_this_session = set()
+
+    def on_plugin_load(self):
+        self._teardown()
+        try:
+            self._menu_item_id = self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.MAIN_MENU,
+                text="Статистика сообщений",
+                on_click=self.on_menu,
+                item_id="open_message_stats",
+            ))
+            self.logger.info("menu item id=%s", self._menu_item_id)
+        except Exception:
+            self.logger.exception("add menu item failed")
+        self.add_on_send_message_hook(priority=0)
+        self.check_day_rollover(show_summary=True)
+        self.maybe_ask_reports()
+
+    def on_plugin_unload(self):
+        self._teardown()
+
+    def _teardown(self):
+        item = self._menu_item_id
+        self._menu_item_id = None
+        if item:
+            try:
+                self.remove_menu_item(item)
+            except Exception:
+                pass
+
+    def on_menu(self, ctx):
+        self.open_stats()
+
+    def on_app_event(self, event_type):
+        if event_type == AppEvent.RESUME:
+            self.check_day_rollover(show_summary=True)
+            self.maybe_ask_reports()
+
+    def milestone_step(self):
+        try:
+            idx = int(self.get_setting("milestone", 1) or 0)
+        except Exception:
+            idx = 1
+        if idx < 0 or idx >= len(MILESTONES):
+            idx = 1
+        return MILESTONES[idx]
+
+    def daily_summary(self):
+        return bool(self.get_setting("daily_summary", True))
+
+    def load_stats(self):
+        try:
+            raw = self.get_setting("stats", "") or ""
+        except Exception:
+            raw = ""
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {"days": {}}
+
+    def save_stats(self, data):
+        days = data.get("days", {})
+        keys = sorted(days.keys())
+        for key in keys[:-MAX_DAYS]:
+            days.pop(key, None)
+        self.set_setting("stats", json.dumps(data))
+
+    def day_entry(self, data, key):
+        days = data.setdefault("days", {})
+        entry = days.get(key)
+        if not isinstance(entry, dict):
+            entry = {"total": 0, "chats": {}}
+            days[key] = entry
+        chats = entry.setdefault("chats", {})
+        if not isinstance(chats, dict):
+            chats = {}
+            entry["chats"] = chats
+        types = entry.setdefault("types", {})
+        if not isinstance(types, dict):
+            types = {}
+            entry["types"] = types
+        return entry
+
+    def resolve_title(self, account, dialog_id):
+        try:
+            mc = get_messages_controller(account)
+            if mc is not None:
+                if dialog_id > 0:
+                    user = mc.getUser(dialog_id)
+                    if user is not None:
+                        name = safe_text(
+                            "%s %s" % (safe_text(user.first_name), safe_text(user.last_name))
+                        )
+                        if name:
+                            return name
+                else:
+                    chat = mc.getChat(-dialog_id)
+                    if chat is not None:
+                        return safe_text(chat.title, "Чат")
+        except Exception:
+            pass
+        return "Чат %s" % dialog_id
+
+    def detect_type(self, params):
+        try:
+            doc = getattr(params, "document", None)
+            if doc is not None:
+                try:
+                    for attr in (doc.attributes or []):
+                        try:
+                            name = str(type(attr).__name__)
+                        except Exception:
+                            name = ""
+                        try:
+                            if getattr(attr, "round_message", False):
+                                return "circle"
+                        except Exception:
+                            pass
+                        if "Voice" in name:
+                            return "voice"
+                        if "Sticker" in name:
+                            return "sticker"
+                        if "Animated" in name:
+                            return "gif"
+                        if "Audio" in name or "Music" in name:
+                            return "music"
+                        if "Video" in name:
+                            return "video"
+                except Exception:
+                    pass
+                return "file"
+            if getattr(params, "photo", None) is not None:
+                return "photo"
+            path = getattr(params, "path", None)
+            if path:
+                p = str(path).lower()
+                if p.endswith((".mp4", ".mov", ".mkv", ".avi", ".webm")):
+                    return "video"
+                if p.endswith((".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav")):
+                    return "voice"
+                if p.endswith((".webp", ".tgs")):
+                    return "sticker"
+                return "file"
+            if getattr(params, "poll", None) is not None:
+                return "poll"
+            if getattr(params, "message", None):
+                return "text"
+            return "other"
+        except Exception:
+            return "other"
+
+    def on_send_message_hook(self, account, params):
+        try:
+            self.count_send(account, params)
+        except Exception:
+            self.logger.exception("count send failed")
+        return HookResult()
+
+    def count_send(self, account, params):
+        peer = getattr(params, "peer", None)
+        if peer is None:
+            return
+        try:
+            dialog_id = int(str(peer).strip())
+        except Exception:
+            return
+        if dialog_id == 0:
+            return
+        key = "%s:%s" % (account, dialog_id)
+        data = self.load_stats()
+        self.check_day_rollover(show_summary=True, data=data)
+        today = today_key()
+        entry = self.day_entry(data, today)
+        chats = entry["chats"]
+        item = chats.get(key)
+        if not isinstance(item, dict):
+            item = {"t": self.resolve_title(account, dialog_id), "c": 0}
+            chats[key] = item
+        item["c"] = int(item.get("c", 0) or 0) + 1
+        entry["total"] = int(entry.get("total", 0) or 0) + 1
+        mtype = self.detect_type(params)
+        types = entry["types"]
+        types[mtype] = int(types.get(mtype, 0) or 0) + 1
+        self.save_stats(data)
+        step = self.milestone_step()
+        if step > 0 and entry["total"] % step == 0:
+            try:
+                BulletinHelper.show_info(
+                    "Сегодня отправлено: %s сообщений в %s чатах"
+                    % (entry["total"], len(chats))
+                )
+            except Exception:
+                pass
+
+    def check_day_rollover(self, show_summary=False, data=None):
+        if data is None:
+            data = self.load_stats()
+        days = data.get("days", {})
+        today = today_key()
+        previous = None
+        for key in sorted(days.keys()):
+            if key < today and days[key].get("total", 0) > 0:
+                previous = key
+        if previous is None:
+            return
+        if self._summary_day == previous:
+            return
+        self._summary_day = previous
+        if not (show_summary and self.daily_summary()):
+            return
+        entry = days[previous]
+        try:
+            label = time.strftime("%d.%m", time.mktime(time.strptime(previous, "%Y-%m-%d")))
+            BulletinHelper.show_info(
+                "Итог за %s: %s сообщений в %s чатах"
+                % (label, entry.get("total", 0), len(entry.get("chats", {})))
+            )
+        except Exception:
+            pass
+
+    def aggregate(self, pred=None):
+        data = self.load_stats()
+        days = data.get("days", {})
+        total = 0
+        types = {}
+        chats = {}
+        for key, entry in days.items():
+            if pred is not None and not pred(key):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            total += int(entry.get("total", 0) or 0)
+            for t, c in (entry.get("types") or {}).items():
+                types[t] = types.get(t, 0) + int(c or 0)
+            for ck, it in (entry.get("chats") or {}).items():
+                if not isinstance(it, dict):
+                    continue
+                agg = chats.setdefault(ck, {"t": it.get("t", "Чат"), "c": 0})
+                agg["c"] = agg.get("c", 0) + int(it.get("c", 0) or 0)
+        return total, types, chats
+
+    def types_line(self, types):
+        parts = []
+        for t in TYPE_ORDER:
+            c = int(types.get(t, 0) or 0)
+            if c > 0:
+                parts.append("%s %s" % (TYPE_NAMES.get(t, t), c))
+        return " · ".join(parts) if parts else "нет данных по типам"
+
+    def make_row(self, context, text, bold=False, small=False):
+        row = TextView(context)
+        row.setTextSize(12.0 if small else 15.0)
+        row.setTextColor(
+            Theme.getColor(
+                Theme.key_windowBackgroundWhiteGrayText
+                if small
+                else Theme.key_windowBackgroundWhiteBlackText
+            )
+        )
+        row.setTypeface(Typeface.DEFAULT_BOLD if bold else Typeface.DEFAULT)
+        row.setPadding(dp(16), dp(6), dp(16), dp(6))
+        try:
+            row.setText(safe_text(text, ""))
+        except Exception:
+            row.setText("")
+        return row
+
+    def add_section(self, context, root, title, total, types):
+        root.addView(
+            self.make_row(context, "%s — %s сообщений" % (title, total), bold=True),
+            LinearLayout.LayoutParams(-1, -2),
+        )
+        root.addView(
+            self.make_row(context, self.types_line(types), small=True),
+            LinearLayout.LayoutParams(-1, -2),
+        )
+
+    def build_stats_view(self, activity, sections, top_chats, top_title):
+        root = LinearLayout(activity)
+        root.setOrientation(LinearLayout.VERTICAL)
+        root.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite))
+        for title, total, types in sections:
+            self.add_section(activity, root, title, total, types)
+        if top_chats:
+            root.addView(
+                self.make_row(activity, top_title, bold=True),
+                LinearLayout.LayoutParams(-1, -2),
+            )
+            for ck, it in top_chats:
+                root.addView(
+                    self.make_row(activity, "%s — %s" % (it.get("t", "Чат"), it.get("c", 0))),
+                    LinearLayout.LayoutParams(-1, -2),
+                )
+        scroll = ScrollView(activity)
+        scroll.addView(root, ScrollView.LayoutParams(-1, -2))
+        return scroll
+
+    def show_stats_dialog(self, activity, sections, top_chats=None, top_title="Топ чатов"):
+        try:
+            scroll = self.build_stats_view(activity, sections, top_chats, top_title)
+            builder = AlertDialogBuilder(activity)
+            builder.set_title(__name__)
+            builder.set_view(scroll, height=-2)
+            builder.set_positive_button("Закрыть", lambda b, w: b.dismiss())
+            builder.show()
+        except Exception as e:
+            self.logger.exception("show stats dialog failed")
+            BulletinHelper.show_error("Ошибка: %s" % e)
+
+    def open_stats(self):
+        try:
+            fragment = get_last_fragment()
+            if fragment is None:
+                BulletinHelper.show_error("Нет активного экрана")
+                return
+            activity = fragment.getParentActivity()
+            if activity is None:
+                BulletinHelper.show_error("Нет активного окна")
+                return
+            today = today_key()
+            week_start = time.strftime("%Y-%m-%d", time.localtime(time.time() - 6 * 86400))
+            month_key = today[:7]
+            year_key = today[:4]
+            _, all_types, all_chats = self.aggregate()
+            top = sorted(
+                all_chats.items(), key=lambda kv: -int(kv[1].get("c", 0) or 0)
+            )[:8]
+            sections = [
+                ("Сегодня",) + self.aggregate(pred=lambda k: k == today),
+                ("За 7 дней",) + self.aggregate(pred=lambda k: k >= week_start),
+                ("За месяц",) + self.aggregate(pred=lambda k: k.startswith(month_key)),
+                ("За год",) + self.aggregate(pred=lambda k: k.startswith(year_key)),
+                ("За всё время",) + self.aggregate(),
+            ]
+            self.show_stats_dialog(activity, sections, top, "Топ чатов за всё время")
+        except Exception as e:
+            self.logger.exception("open stats failed")
+            BulletinHelper.show_error("Ошибка: %s" % e)
+
+    def maybe_ask_reports(self, attempt=0):
+        try:
+            fragment = get_last_fragment()
+            activity = fragment.getParentActivity() if fragment is not None else None
+        except Exception:
+            activity = None
+        if activity is None:
+            if attempt < 5:
+                run_on_ui_thread(lambda: self.maybe_ask_reports(attempt + 1), delay=1500)
+            return
+        try:
+            self.ask_period_report(activity, period="month")
+            self.ask_period_report(activity, period="year")
+        except Exception:
+            self.logger.exception("period report failed")
+
+    def ask_period_report(self, activity, period="month"):
+        today = today_key()
+        if period == "month":
+            cur = today[:7]
+            prev = previous_month(cur)
+            asked_key = "asked_month"
+            defer_key = "month_defer_ts"
+            label = month_label(prev)
+            title = "Месяц: %s" % label
+            question = "Прошёл %s. Хочешь посмотреть статистику за этот месяц?" % label
+        else:
+            cur = today[:4]
+            prev = str(int(cur) - 1)
+            asked_key = "asked_year"
+            defer_key = "year_defer_ts"
+            label = prev
+            title = "Год: %s" % label
+            question = "Прошёл %s год. Хочешь посмотреть статистику за этот год?" % label
+        if cur in self._asked_this_session:
+            return
+        try:
+            if safe_text(self.get_setting(asked_key, "")) == cur:
+                return
+            defer = int(self.get_setting(defer_key, 0) or 0)
+        except Exception:
+            defer = 0
+        if time.time() - defer < 86400:
+            return
+        total, types, chats = self.aggregate(pred=lambda k: k.startswith(prev))
+        if total <= 0:
+            try:
+                self.set_setting(asked_key, cur)
+            except Exception:
+                pass
+            return
+        self._asked_this_session.add(cur)
+        plugin = self
+        builder = AlertDialogBuilder(activity)
+        builder.set_title(__name__)
+        builder.set_message(
+            "%s\n\nЗа период: %s сообщений в %s чатах" % (question, total, len(chats))
+        )
+        builder.set_positive_button(
+            "Да",
+            lambda b, w: (
+                b.dismiss(),
+                plugin.set_setting(asked_key, cur),
+                plugin.show_stats_dialog(
+                    activity,
+                    [(title, total, types)],
+                    sorted(chats.items(), key=lambda kv: -int(kv[1].get("c", 0) or 0))[:8],
+                    "Топ чатов за период",
+                ),
+            ),
+        )
+        builder.set_negative_button(
+            "Позже",
+            lambda b, w: (
+                b.dismiss(),
+                plugin.set_setting(defer_key, int(time.time())),
+            ),
+        )
+        builder.show()
+
+    def create_settings(self):
+        return [
+            Header("Счётчик сообщений"),
+            Text(
+                "Вся статистика",
+                subtext="Сегодня, 7 дней, месяц, год и всё время",
+                on_click=lambda v: self.open_stats(),
+            ),
+            Selector(
+                key="milestone",
+                text="Плашка каждые N сообщений за день",
+                default=1,
+                items=["Выкл", "10 сообщений", "25 сообщений", "50 сообщений", "100 сообщений"],
+            ),
+            Switch(
+                key="daily_summary",
+                text="Итог за вчерашний день",
+                subtext="Плашка с вчерашней статистикой при первом заходе в новый день",
+                default=True,
+            ),
+            Text(
+                "Сбросить статистику",
+                subtext="Удалить всю накопленную статистику",
+                on_click=lambda v: self.reset_stats(),
+            ),
+            Divider(
+                "Считаются отправленные тобой сообщения по типам: текст, фото, видео, голосовые, "
+                "кружки, файлы, стикеры. В начале нового месяца (или года) плагин сам предложит "
+                "посмотреть статистику за прошедший период. Пункт «Статистика сообщений» есть "
+                "и в трёх точках (⋮) на главном экране."
+            ),
+        ]
+
+    def reset_stats(self):
+        self.save_stats({"days": {}})
+        self._summary_day = None
+        try:
+            self.set_setting("asked_month", today_key()[:7])
+            self.set_setting("asked_year", today_key()[:4])
+        except Exception:
+            pass
+        BulletinHelper.show_info("Статистика сброшена")
