@@ -132,6 +132,17 @@ def send_document(filename, file_bytes, version):
 
 
 def discover_chat_id():
+    try:
+        status, resp = http(TG + "/getMe")
+        me = json.loads(resp)
+        if not me.get("ok"):
+            print("BOT TOKEN ERROR: %s" % resp)
+            return
+        info = me["result"]
+        print("Token belongs to: @%s (%s)" % (info.get("username"), info.get("first_name")))
+    except Exception as e:
+        print("BOT TOKEN ERROR: %s" % e)
+        return
     status, resp = http(TG + "/getUpdates")
     updates = json.loads(resp)
     seen = {}
@@ -145,7 +156,10 @@ def discover_chat_id():
             chat.get("type"),
         )
     if not seen:
-        print("No chats yet. Send any message to your bot in Telegram, then rerun.")
+        print(
+            "No chats yet. Make sure you wrote /start to @%s (the bot above), "
+            "then rerun." % (json.loads(http(TG + "/getMe")[1]).get("result", {}).get("username", "?"))
+        )
         return
     for chat_id, who in sorted(seen.items()):
         print("CHAT_ID=%s  # %s" % (chat_id, who))
