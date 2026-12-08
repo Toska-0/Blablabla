@@ -1,0 +1,377 @@
+# Message Stats v1.0.0
+from base_plugin import AppEvent, BasePlugin, HookResult, MenuItemData, MenuItemType
+from client_utils import get_last_fragment, get_messages_controller
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Selector, Switch, Text
+
+from android.graphics import Typeface
+from android.view import Gravity
+from android.widget import LinearLayout, ScrollView, TextView
+from org.telegram.messenger import AndroidUtilities, UserConfig
+from org.telegram.ui.ActionBar import Theme
+
+import json
+import time
+
+__id__ = "message_stats"
+__name__ = "Message Stats"
+__description__ = (
+    "Считает, сколько сообщений и в какие чаты ты отправляешь за день и за неделю. "
+    "Плашки-итоги показываются сами: каждые N сообщений за день и итог за вчерашний день. "
+    "Полная статистика — пункт «Статистика сообщений» в трёх точках."
+)
+__author__ = "vibe"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/7"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.5.0"
+__category__ = "tools"
+
+MAX_DAYS = 14
+MILESTONES = [0, 10, 25, 50, 100]
+
+
+def dp(v):
+    return AndroidUtilities.dp(v)
+
+
+def safe_text(s, fallback=""):
+    if s is None:
+        return fallback
+    s = str(s).strip()
+    return s if s else fallback
+
+
+def today_key():
+    return time.strftime("%Y-%m-%d")
+
+
+class MessageStatsPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self._menu_item_id = None
+        self._summary_day = None
+
+    def on_plugin_load(self):
+        self._teardown()
+        try:
+            self._menu_item_id = self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.MAIN_MENU,
+                text="Статистика сообщений",
+                on_click=self.on_menu,
+                item_id="open_message_stats",
+            ))
+            self.logger.info("menu item id=%s", self._menu_item_id)
+        except Exception:
+            self.logger.exception("add menu item failed")
+        self.add_on_send_message_hook(priority=0)
+        self.check_day_rollover(show_summary=True)
+
+    def on_plugin_unload(self):
+        self._teardown()
+
+    def _teardown(self):
+        item = self._menu_item_id
+        self._menu_item_id = None
+        if item:
+            try:
+                self.remove_menu_item(item)
+            except Exception:
+                pass
+
+    def on_menu(self, ctx):
+        self.open_stats()
+
+    def on_app_event(self, event_type):
+        if event_type == AppEvent.RESUME:
+            self.check_day_rollover(show_summary=True)
+
+    def milestone_step(self):
+        try:
+            idx = int(self.get_setting("milestone", 1) or 0)
+        except Exception:
+            idx = 1
+        if idx < 0 or idx >= len(MILESTONES):
+            idx = 1
+        return MILESTONES[idx]
+
+    def daily_summary(self):
+        return bool(self.get_setting("daily_summary", True))
+
+    def load_stats(self):
+        try:
+            raw = self.get_setting("stats", "") or ""
+        except Exception:
+            raw = ""
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {"days": {}}
+
+    def save_stats(self, data):
+        days = data.get("days", {})
+        keys = sorted(days.keys())
+        for key in keys[:-MAX_DAYS]:
+            days.pop(key, None)
+        self.set_setting("stats", json.dumps(data))
+
+    def day_entry(self, data, key):
+        days = data.setdefault("days", {})
+        entry = days.get(key)
+        if not isinstance(entry, dict):
+            entry = {"total": 0, "chats": {}}
+            days[key] = entry
+        chats = entry.setdefault("chats", {})
+        if not isinstance(chats, dict):
+            chats = {}
+            entry["chats"] = chats
+        return entry
+
+    def resolve_title(self, account, dialog_id):
+        try:
+            mc = get_messages_controller(account)
+            if mc is not None:
+                if dialog_id > 0:
+                    user = mc.getUser(dialog_id)
+                    if user is not None:
+                        name = safe_text(
+                            "%s %s" % (safe_text(user.first_name), safe_text(user.last_name))
+                        )
+                        if name:
+                            return name
+                else:
+                    chat = mc.getChat(-dialog_id)
+                    if chat is not None:
+                        return safe_text(chat.title, "Чат")
+        except Exception:
+            pass
+        return "Чат %s" % dialog_id
+
+    def parse_dialog_id(self, peer):
+        try:
+            value = int(str(peer).strip())
+            return value
+        except Exception:
+            return None
+
+    def on_send_message_hook(self, account, params):
+        try:
+            self.count_send(account, params)
+        except Exception:
+            self.logger.exception("count send failed")
+        return HookResult()
+
+    def count_send(self, account, params):
+        peer = getattr(params, "peer", None)
+        if peer is None:
+            return
+        dialog_id = self.parse_dialog_id(peer)
+        if dialog_id is None or dialog_id == 0:
+            return
+        key = "%s:%s" % (account, dialog_id)
+        data = self.load_stats()
+        self.check_day_rollover(show_summary=True, data=data)
+        today = today_key()
+        entry = self.day_entry(data, today)
+        chats = entry["chats"]
+        item = chats.get(key)
+        if not isinstance(item, dict):
+            item = {"t": self.resolve_title(account, dialog_id), "c": 0}
+            chats[key] = item
+        item["c"] = int(item.get("c", 0) or 0) + 1
+        entry["total"] = int(entry.get("total", 0) or 0) + 1
+        self.save_stats(data)
+        step = self.milestone_step()
+        if step > 0 and entry["total"] % step == 0:
+            try:
+                BulletinHelper.show_info(
+                    "Сегодня отправлено: %s сообщений в %s чатах"
+                    % (entry["total"], len(chats))
+                )
+            except Exception:
+                pass
+
+    def check_day_rollover(self, show_summary=False, data=None):
+        if data is None:
+            data = self.load_stats()
+        days = data.get("days", {})
+        today = today_key()
+        if today in days and days[today].get("total", 0) > 0:
+            return
+        previous = None
+        for key in sorted(days.keys()):
+            if key < today and days[key].get("total", 0) > 0:
+                previous = key
+        if previous is None:
+            return
+        if self._summary_day == previous:
+            return
+        self._summary_day = previous
+        if not (show_summary and self.daily_summary()):
+            return
+        entry = days[previous]
+        try:
+            label = time.strftime("%d.%m", time.mktime(time.strptime(previous, "%Y-%m-%d")))
+            BulletinHelper.show_info(
+                "Итог за %s: %s сообщений в %s чатах"
+                % (label, entry.get("total", 0), len(entry.get("chats", {})))
+            )
+        except Exception:
+            pass
+
+    def week_totals(self):
+        data = self.load_stats()
+        days = data.get("days", {})
+        week_start = time.strftime(
+            "%Y-%m-%d", time.localtime(time.time() - 6 * 86400)
+        )
+        total = 0
+        chats = {}
+        for key, entry in days.items():
+            if key < week_start or not isinstance(entry, dict):
+                continue
+            total += int(entry.get("total", 0) or 0)
+            for ckey, item in (entry.get("chats", {}) or {}).items():
+                if not isinstance(item, dict):
+                    continue
+                agg = chats.setdefault(ckey, {"t": item.get("t", "Чат"), "c": 0})
+                agg["c"] += int(item.get("c", 0) or 0)
+        return total, chats
+
+    def make_row(self, context, text, bold=False, small=False):
+        row = TextView(context)
+        row.setTextSize(12.0 if small else 15.0)
+        row.setTextColor(
+            Theme.getColor(
+                Theme.key_windowBackgroundWhiteGrayText
+                if small
+                else Theme.key_windowBackgroundWhiteBlackText
+            )
+        )
+        row.setTypeface(Typeface.DEFAULT_BOLD if bold else Typeface.DEFAULT)
+        row.setPadding(dp(16), dp(6), dp(16), dp(6))
+        try:
+            row.setText(safe_text(text, ""))
+        except Exception:
+            row.setText("")
+        return row
+
+    def open_stats(self):
+        try:
+            fragment = get_last_fragment()
+            if fragment is None:
+                BulletinHelper.show_error("Нет активного экрана")
+                return
+            activity = fragment.getParentActivity()
+            if activity is None:
+                BulletinHelper.show_error("Нет активного окна")
+                return
+            data = self.load_stats()
+            today = today_key()
+            entry = data.get("days", {}).get(today, {"total": 0, "chats": {}})
+            today_chats = entry.get("chats", {}) or {}
+            week_total, week_chats = self.week_totals()
+            root = LinearLayout(activity)
+            root.setOrientation(LinearLayout.VERTICAL)
+            root.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite))
+            root.addView(
+                self.make_row(
+                    context=activity,
+                    text="Сегодня: %s сообщений в %s чатах"
+                    % (entry.get("total", 0), len(today_chats)),
+                    bold=True,
+                ),
+                LinearLayout.LayoutParams(-1, -2),
+            )
+            if not today_chats:
+                root.addView(
+                    self.make_row(activity, "Пока ничего не отправлено", small=True),
+                    LinearLayout.LayoutParams(-1, -2),
+                )
+            for ckey, item in sorted(
+                today_chats.items(), key=lambda kv: -int(kv[1].get("c", 0) or 0)
+            )[:15]:
+                root.addView(
+                    self.make_row(
+                        activity,
+                        "%s — %s" % (item.get("t", "Чат"), item.get("c", 0)),
+                    ),
+                    LinearLayout.LayoutParams(-1, -2),
+                )
+            root.addView(
+                self.make_row(
+                    activity,
+                    "За 7 дней: %s сообщений" % week_total,
+                    bold=True,
+                ),
+                LinearLayout.LayoutParams(-1, -2),
+            )
+            top = sorted(
+                week_chats.items(), key=lambda kv: -int(kv[1].get("c", 0) or 0)
+            )[:10]
+            if top:
+                root.addView(
+                    self.make_row(activity, "Топ чатов за неделю", small=True),
+                    LinearLayout.LayoutParams(-1, -2),
+                )
+            for ckey, item in top:
+                root.addView(
+                    self.make_row(
+                        activity,
+                        "%s — %s" % (item.get("t", "Чат"), item.get("c", 0)),
+                        small=True,
+                    ),
+                    LinearLayout.LayoutParams(-1, -2),
+                )
+            scroll = ScrollView(activity)
+            scroll.addView(root, ScrollView.LayoutParams(-1, -2))
+            builder = AlertDialogBuilder(activity)
+            builder.set_title(__name__)
+            builder.set_view(scroll, height=-2)
+            builder.set_positive_button("Закрыть", lambda b, w: b.dismiss())
+            builder.show()
+        except Exception as e:
+            self.logger.exception("open stats failed")
+            BulletinHelper.show_error("Ошибка: %s" % e)
+
+    def create_settings(self):
+        return [
+            Header("Счётчик сообщений"),
+            Text(
+                "Статистика за сегодня",
+                subtext="Сколько и куда отправлено (плашкой не лезет)",
+                on_click=lambda v: self.open_stats(),
+            ),
+            Selector(
+                key="milestone",
+                text="Плашка каждые N сообщений за день",
+                default=1,
+                items=["Выкл", "10 сообщений", "25 сообщений", "50 сообщений", "100 сообщений"],
+            ),
+            Switch(
+                key="daily_summary",
+                text="Итог за вчерашний день",
+                subtext="Плашка с вчерашней статистикой при первом заходе в новый день",
+                default=True,
+            ),
+            Text(
+                "Сбросить статистику",
+                subtext="Удалить всю накопленную статистику",
+                on_click=lambda v: self.reset_stats(),
+            ),
+            Divider(
+                "Считаются только отправленные тобой сообщения во всех аккаунтах. "
+                "Статистика показывается сама: плашкой каждые N сообщений за день и итогом "
+                "за вчерашний день — в настройки лезть не нужно. Пункт «Статистика сообщений» "
+                "есть и в трёх точках (⋮) на главном экране."
+            ),
+        ]
+
+    def reset_stats(self):
+        self.save_stats({"days": {}})
+        self._summary_day = None
+        BulletinHelper.show_info("Статистика сброшена")
