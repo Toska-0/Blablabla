@@ -1,0 +1,1315 @@
+# Account Chat Sync v1.7.0
+from base_plugin import AppEvent, BasePlugin, MenuItemData, MenuItemType, MethodHook
+from client_utils import (
+    get_last_fragment,
+    get_messages_controller,
+    get_messages_storage,
+    get_notification_center,
+    get_selected_account,
+    get_user_config,
+    run_on_queue,
+)
+from android_utils import (
+    OnLongClickListener,
+    OnClickListener,
+    copy_to_clipboard,
+    run_on_ui_thread,
+)
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Selector, Switch, Text
+from extera_utils.classes import Base, java_subclass, joverride
+
+from android.graphics import Color, Typeface
+from android.graphics.drawable import GradientDrawable
+from android.os import Bundle
+from android.view import Gravity, ViewGroup
+from android.widget import BaseAdapter, FrameLayout, LinearLayout, ListView, TextView
+from java import dynamic_proxy
+from org.telegram.messenger import AndroidUtilities, R, UserConfig, NotificationCenter
+from org.telegram.tgnet import TLRPC
+from org.telegram.ui import ChatActivity
+
+try:
+    from org.telegram.ui import DialogsActivity
+except Exception:
+    DialogsActivity = None
+from org.telegram.ui.ActionBar import Theme
+
+try:
+    from org.telegram.ui.ActionBar import LocaleController
+except Exception:
+    try:
+        from org.telegram.messenger import LocaleController
+    except Exception:
+        LocaleController = None
+
+import json
+import time
+
+try:
+    from hook_utils import get_method, get_private_field
+except Exception:
+    get_method = None
+    get_private_field = None
+
+__id__ = "account_chat_sync"
+__name__ = "Account Chat Sync"
+__description__ = "Живое зеркало чатов и групп другого аккаунта в основном аккаунте. Без вступлений: чтение идёт через подключённую сессию второго аккаунта, список синхронизируется сам."
+__author__ = "vibe"
+__version__ = "1.7.0"
+__icon__ = "exteraPlugins/7"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.5.0"
+__category__ = "tools"
+
+MAX_DIALOGS = 150
+NID_DIALOGS_RELOAD = getattr(NotificationCenter, "dialogsNeedReload", None)
+NID_NEW_MESSAGES = getattr(NotificationCenter, "didReceivedNewMessages", None)
+AVATAR_COLORS = [
+    0xFFE17076,
+    0xFFFAA774,
+    0xFFA695E7,
+    0xFF7BC862,
+    0xFF6EC9CB,
+    0xFF65AADD,
+    0xFFEE7AAE,
+]
+
+
+def dp(v):
+    return AndroidUtilities.dp(v)
+
+
+def avatar_color_for(name):
+    try:
+        n = sum(ord(c) for c in str(name)[:16])
+    except Exception:
+        n = 0
+    value = AVATAR_COLORS[n % len(AVATAR_COLORS)]
+    if value > 0x7FFFFFFF:
+        value -= 0x100000000
+    return value
+
+
+def safe_text(s, fallback=""):
+    if s is None:
+        return fallback
+    s = str(s).strip()
+    return s if s else fallback
+
+
+@java_subclass(LinearLayout)
+class ChatRow(Base):
+    def build(self, context, on_click, on_long_click, on_pin=None):
+        self.setOrientation(LinearLayout.HORIZONTAL)
+        self.setGravity(Gravity.CENTER_VERTICAL)
+        self.setPadding(dp(12), dp(8), dp(12), dp(8))
+        avatar = TextView(context)
+        avatar.setGravity(Gravity.CENTER)
+        avatar.setTextSize(17.0)
+        avatar.setTextColor(Color.WHITE)
+        avatar.setTypeface(Typeface.DEFAULT_BOLD)
+        avatar_bg = GradientDrawable()
+        avatar_bg.setShape(GradientDrawable.OVAL)
+        avatar_bg.setColor(avatar_color_for("?"))
+        avatar.setBackground(avatar_bg)
+        avatar_params = LinearLayout.LayoutParams(dp(44), dp(44))
+        avatar_params.rightMargin = dp(10)
+        self.addView(avatar, avatar_params)
+        column = LinearLayout(context)
+        column.setOrientation(LinearLayout.VERTICAL)
+        title = TextView(context)
+        title.setTextSize(16.0)
+        title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+        title.setMaxLines(1)
+        title.setSingleLine(True)
+        column.addView(title, LinearLayout.LayoutParams(-1, -2))
+        preview = TextView(context)
+        preview.setTextSize(13.0)
+        preview.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+        preview.setMaxLines(1)
+        preview.setSingleLine(True)
+        column.addView(preview, LinearLayout.LayoutParams(-1, -2))
+        self.addView(column, LinearLayout.LayoutParams(0, -2, 1.0))
+        right = LinearLayout(context)
+        right.setOrientation(LinearLayout.VERTICAL)
+        right.setGravity(Gravity.RIGHT)
+        time_tv = TextView(context)
+        time_tv.setTextSize(12.0)
+        time_tv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+        right.addView(time_tv, LinearLayout.LayoutParams(-2, -2))
+        badge = TextView(context)
+        badge.setTextSize(12.0)
+        badge.setPadding(dp(7), dp(1), dp(7), dp(1))
+        badge.setMinWidth(dp(20))
+        badge.setGravity(Gravity.CENTER)
+        badge_bg = GradientDrawable()
+        badge_bg.setShape(GradientDrawable.OVAL)
+        badge_bg.setColor(Theme.getColor(Theme.key_chats_unreadCounter))
+        badge.setBackground(badge_bg)
+        badge_params = LinearLayout.LayoutParams(-2, -2)
+        badge_params.topMargin = dp(5)
+        right.addView(badge, badge_params)
+        self.addView(right, LinearLayout.LayoutParams(-2, -2))
+        pin_btn = TextView(context)
+        pin_btn.setTextSize(20.0)
+        pin_btn.setGravity(Gravity.CENTER)
+        pin_btn.setMinWidth(dp(34))
+        pin_btn.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+        pin_params = LinearLayout.LayoutParams(dp(34), dp(44))
+        pin_params.leftMargin = dp(6)
+        self.addView(pin_btn, pin_params)
+        if on_pin is not None:
+            pin_btn.setOnClickListener(on_pin)
+        self.avatar_text = avatar
+        self.avatar_bg = avatar_bg
+        self.title_text = title
+        self.preview_text = preview
+        self.time_text = time_tv
+        self.badge = badge
+        self.pin_btn = pin_btn
+        self.row = None
+        if on_click is not None:
+            self.setOnClickListener(on_click)
+        if on_long_click is not None:
+            self.setOnLongClickListener(on_long_click)
+        return self
+
+    def set_row(self, row):
+        try:
+            self.row = row
+            avatar = self.avatar_text
+            title = self.title_text
+            preview = self.preview_text
+            time_tv = self.time_text
+            badge = self.badge
+            if row.get("kind") == "header":
+                avatar.setVisibility(TextView.GONE)
+                preview.setVisibility(TextView.GONE)
+                time_tv.setVisibility(TextView.GONE)
+                badge.setVisibility(TextView.GONE)
+                self.pin_btn.setVisibility(TextView.GONE)
+                title.setTypeface(Typeface.DEFAULT_BOLD)
+                title.setTextSize(13.0)
+                title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+                title.setPadding(dp(4), dp(10), dp(0), dp(4))
+                title.setText(safe_text(row.get("text"), ""))
+                return
+            title.setPadding(dp(0), dp(0), dp(0), dp(0))
+            title.setTextSize(16.0)
+            title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+            avatar.setVisibility(TextView.VISIBLE)
+            preview.setVisibility(TextView.VISIBLE)
+            time_tv.setVisibility(TextView.VISIBLE)
+            self.pin_btn.setVisibility(TextView.VISIBLE)
+            if row.get("added"):
+                self.pin_btn.setText("\u2713")
+                self.pin_btn.setTextColor(Theme.getColor(Theme.key_chats_unreadCounter))
+            else:
+                self.pin_btn.setText("+")
+                self.pin_btn.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+            unread = int(row.get("unread", 0) or 0)
+            muted = bool(row.get("muted", False))
+            chat_title = safe_text(row.get("title"), "?")
+            title.setText(chat_title)
+            avatar.setText(chat_title[:1].upper() if chat_title else "?")
+            self.avatar_bg.setColor(avatar_color_for(chat_title))
+            time_tv.setText(safe_text(row.get("date_str")))
+            if unread > 0:
+                title.setTypeface(Typeface.DEFAULT_BOLD)
+                key = Theme.key_chats_unreadCounterMuted if muted else Theme.key_chats_unreadCounter
+                bg = badge.getBackground()
+                if bg is not None:
+                    bg.setColor(Theme.getColor(key))
+                badge.setText(str(unread))
+                badge.setVisibility(TextView.VISIBLE)
+            else:
+                title.setTypeface(Typeface.DEFAULT)
+                badge.setVisibility(TextView.GONE)
+            text = safe_text(row.get("preview"))
+            prefix = ""
+            if row.get("pinned"):
+                prefix = "\U0001F4CC "
+            if muted:
+                prefix = prefix + "\U0001F50A "
+            if text:
+                preview.setText(prefix + text)
+            else:
+                preview.setText(prefix)
+            badge.setTextColor(Theme.getColor(Theme.key_chats_unreadCounterText))
+        except Exception:
+            pass
+
+
+@java_subclass(BaseAdapter)
+class SyncAdapter(Base):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    @joverride()
+    def getCount(self):
+        return len(self.plugin.flat_rows())
+
+    @joverride()
+    def getItem(self, position):
+        return None
+
+    @joverride()
+    def getItemId(self, position):
+        return position
+
+    @joverride()
+    def getView(self, position, convertView, parent):
+        try:
+            rows = self.plugin.flat_rows()
+            if position >= len(rows):
+                return convertView
+            row = rows[position]
+            context = parent.getContext()
+            view = ChatRow.new_instance(context)
+            on_pin = None
+            shown = row
+            if row.get("kind") != "header":
+                shown = dict(row)
+                shown["added"] = self.plugin.is_pinned(row.get("account"), row.get("did"))
+                on_pin = self.plugin.make_pin_click(row)
+            view.build(context, self.plugin.make_click(row), self.plugin.make_long_click(row), on_pin)
+            view.set_row(shown)
+            return view.java
+        except Exception:
+            self.plugin.logger.exception("adapter getView failed")
+            return convertView
+
+
+
+NC_DELEGATE_IFACE = getattr(NotificationCenter, "NotificationCenterDelegate", None)
+
+
+class SyncDelegate(dynamic_proxy(NC_DELEGATE_IFACE)):
+    def __init__(self, plugin):
+        super().__init__()
+        self.plugin = plugin
+
+    def didReceivedNotification(self, nid, account, args):
+        try:
+            self.plugin.on_notification(nid, account, args)
+        except Exception:
+            self.plugin.logger.exception("notification handler failed")
+
+
+class AccountChatSyncPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.delegate = None
+        self.dialog_adapter = None
+        self.dialog_header = None
+        self.accounts_rows = []
+        self.flat = []
+        self.built_at = 0
+        self._refresh_pending = False
+        self._registered_accounts = []
+        self._pending_open = None
+        self._return_account = None
+        self._chat_fragment = None
+        self._watching = None
+        self._load_attempts = 0
+        self._menu_item_id = None
+        self._drawer_item_id = None
+        self._menu_hook = None
+        self._panel = None
+        self._panel_parent = None
+        self._panel_pins_key = None
+        self._panel_gen = 0
+
+    def on_plugin_load(self):
+        self._teardown()
+        self.delegate = SyncDelegate(self)
+        self._add_menu_items()
+        self._install_options_long_press()
+        accounts = self.activated_accounts()
+        if not accounts:
+            BulletinHelper.show_error("Нет активных аккаунтов")
+            return
+        run_on_ui_thread(lambda: self._register_observers(accounts))
+        self.start_panel_poller()
+
+    def _add_menu_items(self):
+        try:
+            self._menu_item_id = self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.MAIN_MENU,
+                text="Синхро-чаты",
+                on_click=self.on_main_menu,
+                item_id="open_mirror_chats",
+            ))
+            self.logger.info("main menu item id=%s", self._menu_item_id)
+        except Exception:
+            self.logger.exception("add MAIN_MENU item failed")
+        try:
+            self._drawer_item_id = self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.DRAWER_MENU,
+                text="Синхро-чаты",
+                on_click=self.on_main_menu,
+                item_id="open_mirror_chats_drawer",
+            ))
+            self.logger.info("drawer item id=%s", self._drawer_item_id)
+        except Exception:
+            self.logger.exception("add DRAWER_MENU item failed")
+
+    def on_main_menu(self, ctx):
+        try:
+            self.logger.info("main menu item clicked")
+        except Exception:
+            pass
+        self.open_mirror_fragment()
+
+    def _install_options_long_press(self):
+        if get_method is None:
+            self.logger.info("hook_utils unavailable, long-press trigger skipped")
+            return
+        try:
+            m = get_method(
+                "org.telegram.ui.DialogsActivity", "createActionBar", "android.content.Context"
+            )
+        except Exception:
+            m = None
+        if m is None:
+            self.logger.info("createActionBar not found, long-press trigger skipped")
+            return
+        plugin = self
+
+        class OptionsHook(MethodHook):
+            def after_hooked_method(self, param):
+                try:
+                    if get_private_field is None:
+                        return
+                    options_item = get_private_field(param.thisObject, "optionsItem")
+                    if options_item is None:
+                        return
+
+                    def on_long_click(view):
+                        try:
+                            plugin.logger.info("options long press -> mirror list")
+                        except Exception:
+                            pass
+                        plugin.open_mirror_fragment()
+                        return True
+
+                    options_item.setOnLongClickListener(OnLongClickListener(on_long_click))
+                except Exception:
+                    try:
+                        plugin.logger.exception("options long press install failed")
+                    except Exception:
+                        pass
+
+        try:
+            self._menu_hook = self.hook_method(m, OptionsHook())
+            self.logger.info("options long-press hook installed")
+        except Exception:
+            self.logger.exception("hook createActionBar failed")
+
+    def on_plugin_unload(self):
+        self._teardown()
+
+    def on_app_event(self, event_type):
+        if event_type == AppEvent.RESUME and self.auto_refresh():
+            self.schedule_refresh(300)
+
+    def _teardown(self):
+        self._watching = None
+        self._pending_open = None
+        self._panel_gen += 1
+        self.detach_pinned_panel()
+        main_item = self._menu_item_id
+        self._menu_item_id = None
+        if main_item:
+            try:
+                self.remove_menu_item(main_item)
+            except Exception:
+                pass
+        drawer_item = self._drawer_item_id
+        self._drawer_item_id = None
+        if drawer_item:
+            try:
+                self.remove_menu_item(drawer_item)
+            except Exception:
+                pass
+        if self._menu_hook is not None:
+            try:
+                self.unhook_method(self._menu_hook)
+            except Exception:
+                pass
+            self._menu_hook = None
+        registered = list(self._registered_accounts)
+        delegate = self.delegate
+        if delegate is not None and registered:
+            def do_remove():
+                try:
+                    for acc in registered:
+                        center = get_notification_center(acc)
+                        if center is None:
+                            continue
+                        for nid in (NID_DIALOGS_RELOAD, NID_NEW_MESSAGES):
+                            if nid is not None:
+                                center.removeObserver(delegate, nid)
+                except Exception:
+                    self.logger.exception("remove observers failed")
+
+            run_on_ui_thread(do_remove)
+        self._registered_accounts = []
+        self.delegate = None
+        self.dialog_adapter = None
+        self.dialog_header = None
+        self.accounts_rows = []
+        self.flat = []
+        self._refresh_pending = False
+
+    def _register_observers(self, accounts):
+        try:
+            delegate = self.delegate
+            if delegate is None:
+                return
+            for acc in accounts:
+                center = get_notification_center(acc)
+                if center is None:
+                    continue
+                if NID_DIALOGS_RELOAD is not None:
+                    center.addObserver(delegate, NID_DIALOGS_RELOAD)
+                if NID_NEW_MESSAGES is not None:
+                    center.addObserver(delegate, NID_NEW_MESSAGES)
+                self._registered_accounts.append(acc)
+            self.schedule_refresh(200)
+        except Exception:
+            self.logger.exception("register observers failed")
+
+    def max_account_slots(self):
+        try:
+            value = int(getattr(UserConfig, "MAX_ACCOUNT_COUNT", 0) or 0)
+        except Exception:
+            value = 0
+        return value if value > 0 else 8
+
+    def activated_accounts(self):
+        result = []
+        try:
+            count = int(UserConfig.getActivatedAccountsCount())
+        except Exception:
+            count = -1
+        limit = max(self.max_account_slots(), count if count > 0 else 0)
+        for i in range(limit):
+            try:
+                uc = UserConfig.getInstance(i)
+                if uc is not None and uc.isClientActivated():
+                    result.append(i)
+            except Exception:
+                self.logger.exception("probe account %s failed", i)
+                continue
+        self.logger.info("activated accounts: %s (count=%s slots=%s)", result, count, self.max_account_slots())
+        return result
+
+    def account_display_name(self, account):
+        try:
+            uc = UserConfig.getInstance(account)
+            user = uc.getCurrentUser() if uc else None
+            if user is not None:
+                name = safe_text(
+                    "%s %s" % (safe_text(user.first_name), safe_text(user.last_name))
+                )
+                if name:
+                    return name
+        except Exception:
+            pass
+        return "Аккаунт %s" % account
+
+    def mirror_accounts(self):
+        selected = get_selected_account()
+        others = [a for a in self.activated_accounts() if a != selected]
+        try:
+            mode = int(self.get_setting("mirror_mode", 0) or 0)
+        except Exception:
+            mode = 0
+        if mode <= 0:
+            return others
+        if mode <= len(others):
+            return [others[mode - 1]]
+        return others
+
+    def show_preview(self):
+        return bool(self.get_setting("show_preview", True))
+
+    def auto_refresh(self):
+        return bool(self.get_setting("auto_refresh", True))
+
+    def notify_new(self):
+        return bool(self.get_setting("notify_new", False))
+
+    def sync_status_text(self):
+        total = sum(len(entry["chats"]) for entry in self.accounts_rows)
+        names = ", ".join(entry["name"] for entry in self.accounts_rows) or "нет аккаунтов"
+        when = time.strftime("%H:%M:%S", time.localtime(self.built_at)) if self.built_at else "-"
+        if total == 0 and self._load_attempts > 0:
+            return "Синхронизировано: %s\nЗагружаю чаты… попытка %s" % (names, self._load_attempts)
+        return "Синхронизировано: %s\nЧатов: %s · Обновлено: %s" % (names, total, when)
+
+    def flat_rows(self):
+        return self.flat
+
+    def make_click(self, row):
+        plugin = self
+
+        def onClick(view):
+            try:
+                plugin.logger.info("chat row clicked: %s", row.get("did"))
+                plugin.open_chat(row)
+            except Exception as e:
+                plugin.logger.exception("click handler failed")
+                BulletinHelper.show_error("Ошибка нажатия: %s" % e)
+
+        return OnClickListener(onClick)
+
+    def make_long_click(self, row):
+        plugin = self
+
+        def onLongClick(view):
+            try:
+                plugin.switch_account(row.get("account", -1))
+                return True
+            except Exception as e:
+                plugin.logger.exception("long click handler failed")
+                BulletinHelper.show_error("Ошибка нажатия: %s" % e)
+            return False
+
+        return OnLongClickListener(onLongClick)
+
+    def pinned_chats(self):
+        raw = self.get_setting("pinned_chats", "") or ""
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def save_pinned_chats(self, pins):
+        self.set_setting("pinned_chats", json.dumps(pins))
+        self._panel_pins_key = None
+
+    def is_pinned(self, account, did):
+        try:
+            account = int(account)
+            did = int(did)
+        except Exception:
+            return False
+        for p in self.pinned_chats():
+            try:
+                if int(p.get("account", -1)) == account and int(p.get("did", 0)) == did:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def make_pin_click(self, row):
+        plugin = self
+
+        def onClick(view):
+            try:
+                plugin.toggle_pin(row)
+            except Exception as e:
+                plugin.logger.exception("pin click failed")
+                BulletinHelper.show_error("Ошибка: %s" % e)
+
+        return OnClickListener(onClick)
+
+    def toggle_pin(self, row):
+        account = int(row.get("account", -1))
+        did = int(row.get("did", 0))
+
+        def keep(p):
+            try:
+                return not (int(p.get("account", -1)) == account and int(p.get("did", 0)) == did)
+            except Exception:
+                return True
+
+        pins = self.pinned_chats()
+        if self.is_pinned(account, did):
+            self.save_pinned_chats([p for p in pins if keep(p)])
+            BulletinHelper.show_info("Чат убран с главного экрана")
+        else:
+            self.save_pinned_chats(
+                pins + [{"account": account, "did": did, "title": safe_text(row.get("title"), "?")}]
+            )
+            BulletinHelper.show_success("Чат добавлен на главный экран")
+        self.refresh_fragment()
+
+    def unpin_key(self, account, did):
+        try:
+            account = int(account)
+            did = int(did)
+        except Exception:
+            return
+
+        def keep(p):
+            try:
+                return not (int(p.get("account", -1)) == account and int(p.get("did", 0)) == did)
+            except Exception:
+                return True
+
+        self.save_pinned_chats([p for p in self.pinned_chats() if keep(p)])
+        self.refresh_fragment()
+
+    def start_panel_poller(self):
+        self._panel_gen += 1
+        gen = self._panel_gen
+        stop_event = getattr(self, "stop_event", None)
+
+        def tick():
+            if gen != self._panel_gen:
+                return
+            if stop_event is not None and stop_event.is_set():
+                return
+            try:
+                self.update_pinned_panel()
+            except Exception:
+                self.logger.exception("pinned panel tick failed")
+            run_on_ui_thread(tick, delay=800)
+
+        run_on_ui_thread(tick, delay=500)
+
+    def is_dialogs_fragment(self, frag):
+        try:
+            if DialogsActivity is not None and isinstance(frag, DialogsActivity):
+                return True
+        except Exception:
+            pass
+        try:
+            return str(frag.getClass().getName()).endswith("DialogsActivity")
+        except Exception:
+            return False
+
+    def update_pinned_panel(self):
+        pins = self.pinned_chats()
+        frag = None
+        fv = None
+        try:
+            frag = get_last_fragment()
+            fv = frag.getFragmentView() if frag is not None else None
+        except Exception:
+            frag = None
+            fv = None
+        if not pins or frag is None or fv is None or not self.is_dialogs_fragment(frag):
+            self.detach_pinned_panel()
+            return
+        key = json.dumps(pins, sort_keys=True)
+        if (
+            self._panel is not None
+            and self._panel_parent is not None
+            and fv == self._panel_parent
+            and key == self._panel_pins_key
+        ):
+            return
+        self.detach_pinned_panel()
+        try:
+            activity = frag.getParentActivity()
+        except Exception:
+            activity = None
+        if activity is None:
+            return
+        if not isinstance(fv, ViewGroup):
+            self.logger.info("fragment view is not a ViewGroup: %s", type(fv).__name__)
+            return
+        panel = self.build_pinned_panel(activity, pins)
+        params = FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL)
+        params.rightMargin = dp(4)
+        try:
+            fv.addView(panel, params)
+        except Exception:
+            self.logger.exception("attach pinned panel failed")
+            return
+        self._panel = panel
+        self._panel_parent = fv
+        self._panel_pins_key = key
+
+    def build_pinned_panel(self, context, pins):
+        plugin = self
+        panel = LinearLayout(context)
+        panel.setOrientation(LinearLayout.VERTICAL)
+        panel.setGravity(Gravity.CENTER_HORIZONTAL)
+        for p in pins:
+            try:
+                title = safe_text(p.get("title"), "?")
+                item = TextView(context)
+                item.setGravity(Gravity.CENTER)
+                item.setTextSize(15.0)
+                item.setTextColor(Color.WHITE)
+                item.setTypeface(Typeface.DEFAULT_BOLD)
+                bg = GradientDrawable()
+                bg.setShape(GradientDrawable.OVAL)
+                bg.setColor(avatar_color_for(title))
+                item.setBackground(bg)
+                item.setText(title[:1].upper() if title else "?")
+                lp = LinearLayout.LayoutParams(dp(40), dp(40))
+                lp.topMargin = dp(4)
+                panel.addView(item, lp)
+                row = {
+                    "kind": "chat",
+                    "account": int(p.get("account", -1)),
+                    "did": int(p.get("did", 0)),
+                    "title": title,
+                }
+                item.setOnClickListener(plugin.make_click(row))
+
+                def make_unpin(pr):
+                    def onLongClick(view):
+                        try:
+                            plugin.unpin_key(pr.get("account", -1), pr.get("did", 0))
+                            BulletinHelper.show_info("Чат убран с главного экрана")
+                            return True
+                        except Exception:
+                            plugin.logger.exception("panel unpin failed")
+                        return False
+
+                    return OnLongClickListener(onLongClick)
+
+                item.setOnLongClickListener(make_unpin(row))
+            except Exception:
+                self.logger.exception("pinned panel item failed")
+        return panel
+
+    def detach_pinned_panel(self):
+        panel = self._panel
+        parent = self._panel_parent
+        self._panel = None
+        self._panel_parent = None
+        self._panel_pins_key = None
+        if panel is not None and parent is not None:
+            try:
+                parent.removeView(panel)
+            except Exception:
+                pass
+
+    def open_chat(self, row):
+        account = row.get("account")
+        dialog_id = row.get("did")
+        self.logger.info("open chat %s account %s", dialog_id, account)
+        try:
+            self.close_mirror_dialog()
+            if self._watching is None:
+                self._return_account = get_selected_account()
+            if get_selected_account() == account:
+                self.present_dialog(account, dialog_id)
+                return
+            fragment = get_last_fragment()
+            activity = fragment.getParentActivity() if fragment else None
+            if activity is None:
+                BulletinHelper.show_error("Нет активного окна")
+                return
+            self._pending_open = (account, dialog_id, 0)
+            activity.switchToAccount(account, False)
+            run_on_ui_thread(self.open_pending, delay=200)
+        except Exception as e:
+            self.logger.exception("open chat failed")
+            BulletinHelper.show_error("Не удалось открыть чат: %s" % e)
+
+    def open_pending(self):
+        pending = getattr(self, "_pending_open", None)
+        if not pending:
+            return
+        account, dialog_id, attempt = pending[0], pending[1], pending[2]
+        if get_selected_account() != account:
+            if attempt < 12:
+                self._pending_open = (account, dialog_id, attempt + 1)
+                run_on_ui_thread(self.open_pending, delay=120)
+            else:
+                self._pending_open = None
+                BulletinHelper.show_error("Не удалось переключиться на аккаунт")
+            return
+        self._pending_open = None
+        self.present_dialog(account, dialog_id, attempt)
+
+    def present_dialog(self, account, dialog_id, attempt=0):
+        try:
+            fragment = get_last_fragment()
+            if attempt == 0:
+                try:
+                    self.logger.info(
+                        "present: fragment=%s parent=%s selected=%s",
+                        type(fragment).__name__ if fragment else None,
+                        (fragment.getParentActivity() is not None) if fragment else None,
+                        get_selected_account(),
+                    )
+                except Exception:
+                    pass
+            if fragment is None:
+                if attempt < 12:
+                    run_on_ui_thread(lambda: self.present_dialog(account, dialog_id, attempt + 1), delay=120)
+                else:
+                    BulletinHelper.show_error("Нет активного экрана")
+                return
+            args = Bundle()
+            args.putInt("currentAccount", account)
+            if attempt < 6:
+                args.putLong("dialog_id", dialog_id)
+            elif dialog_id > 0:
+                args.putLong("user_id", dialog_id)
+            else:
+                args.putLong("chat_id", -dialog_id)
+            chat = ChatActivity(args)
+            if fragment.presentFragment(chat):
+                self.logger.info("chat opened on attempt %s", attempt)
+                self._chat_fragment = chat
+                self.watch_chat_closed(account)
+            elif attempt < 12:
+                self.logger.info("presentFragment returned False for %s, retry %s", dialog_id, attempt + 1)
+                run_on_ui_thread(lambda: self.present_dialog(account, dialog_id, attempt + 1), delay=120)
+            else:
+                self.logger.info("presentFragment failed after retries for %s", dialog_id)
+                BulletinHelper.show_error("Чат не открылся — открой его в списке вручную")
+        except Exception as e:
+            self.logger.exception("present dialog failed")
+            BulletinHelper.show_error("Не удалось открыть чат: %s" % e)
+
+    def watch_chat_closed(self, account):
+        self._watching = account
+
+        def check():
+            if self._watching != account:
+                return
+            try:
+                if get_selected_account() != account:
+                    self._watching = None
+                    return
+                frag = self._chat_fragment
+                if frag is None:
+                    self._watching = None
+                    return
+                closed = False
+                try:
+                    closed = frag.getParentActivity() is None or frag.getFragmentView() is None
+                except Exception:
+                    closed = True
+                if closed:
+                    self._chat_fragment = None
+                    self._watching = None
+                    ret = self._return_account
+                    if ret is not None and ret != account:
+                        self.logger.info("chat closed, returning to account %s", ret)
+                        self.switch_account(ret)
+                    return
+                run_on_ui_thread(check, delay=600)
+            except Exception:
+                self.logger.exception("chat watcher failed")
+                self._watching = None
+
+        run_on_ui_thread(check, delay=1200)
+
+    def switch_account(self, account):
+        try:
+            fragment = get_last_fragment()
+            activity = fragment.getParentActivity() if fragment else None
+            if activity is None:
+                BulletinHelper.show_error("Не удалось переключить аккаунт")
+                return
+            activity.switchToAccount(account, False)
+        except Exception:
+            self.logger.exception("switch account failed")
+            BulletinHelper.show_error("Не удалось переключить аккаунт")
+
+    def open_mirror_fragment(self):
+        self.logger.info("open mirror dialog called")
+        try:
+            fragment = get_last_fragment()
+            if fragment is None:
+                BulletinHelper.show_error("Нет активного экрана")
+                return
+            activity = fragment.getParentActivity()
+            if activity is None:
+                BulletinHelper.show_error("Нет активного окна")
+                return
+            self.dialog_adapter = SyncAdapter.new_instance(init_args=[self])
+            root = LinearLayout(activity)
+            root.setOrientation(LinearLayout.VERTICAL)
+            root.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite))
+            header = TextView(activity)
+            header.setTextSize(13.0)
+            header.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+            header.setPadding(dp(16), dp(12), dp(16), dp(4))
+            header.setText(self.sync_status_text())
+            self.dialog_header = header
+            root.addView(header, LinearLayout.LayoutParams(-1, -2))
+            list_view = ListView(activity)
+            list_view.setDivider(None)
+            list_view.setDividerHeight(0)
+            list_view.setAdapter(self.dialog_adapter.java)
+            root.addView(list_view, LinearLayout.LayoutParams(-1, dp(460)))
+            builder = AlertDialogBuilder(activity)
+            builder.set_title(__name__)
+            builder.set_view(root, height=-2)
+            builder.set_positive_button("Закрыть", lambda b, w: b.dismiss())
+            builder.show()
+            self._mirror_builder = builder
+            self.schedule_refresh(0)
+        except Exception as e:
+            self.logger.exception("open mirror dialog failed")
+            BulletinHelper.show_error("Ошибка: %s" % e)
+
+    def close_mirror_dialog(self):
+        builder = getattr(self, "_mirror_builder", None)
+        self._mirror_builder = None
+        self.dialog_adapter = None
+        self.dialog_header = None
+        if builder is not None:
+            try:
+                builder.dismiss()
+            except Exception:
+                pass
+
+    def refresh_fragment(self):
+        try:
+            adapter = self.dialog_adapter
+            if adapter is not None:
+                adapter.java.notifyDataSetChanged()
+            header = self.dialog_header
+            if header is not None:
+                header.setText(self.sync_status_text())
+        except Exception:
+            self.logger.exception("refresh dialog failed")
+
+    def on_notification(self, nid, account, args):
+        if not self.auto_refresh():
+            return
+        if nid == NID_DIALOGS_RELOAD and account in self.mirror_accounts():
+            self.schedule_refresh(300)
+        elif nid == NID_NEW_MESSAGES and self.notify_new() and account in self.mirror_accounts():
+            self.notify_new_message(account, args)
+
+    def notify_new_message(self, account, args):
+        try:
+            title = None
+            if args and len(args) > 1 and args[1] is not None:
+                items = args[1]
+                if items.size() > 0:
+                    mo = items.get(0)
+                    peer = mo.JS.messageOwner.peer_id
+                    if peer is not None:
+                        mc = get_messages_controller(account)
+                        if peer.user_id:
+                            user = mc.getUser(peer.user_id) if mc else None
+                            title = user.first_name if user else None
+                        elif peer.channel_id:
+                            chat = mc.getChat(peer.channel_id) if mc else None
+                            title = chat.title if chat else None
+                        elif peer.chat_id:
+                            chat = mc.getChat(peer.chat_id) if mc else None
+                            title = chat.title if chat else None
+            name = self.account_display_name(account)
+            if title:
+                BulletinHelper.show_info("%s: новое сообщение в «%s»" % (name, title))
+            else:
+                BulletinHelper.show_info("%s: новые сообщения" % name)
+        except Exception:
+            self.logger.exception("notify new message failed")
+
+    def schedule_refresh(self, delay):
+        if self._refresh_pending:
+            return
+        self._refresh_pending = True
+
+        def task():
+            self._refresh_pending = False
+            self.rebuild_snapshot()
+
+        run_on_queue(task, delay=delay)
+
+    def rebuild_snapshot(self):
+        try:
+            rows = []
+            for account in self.mirror_accounts():
+                entry = self.snapshot_account(account)
+                if entry is not None:
+                    rows.append(entry)
+            self.accounts_rows = rows
+            self.built_at = time.time()
+            flat = []
+            total = 0
+            for entry in rows:
+                flat.append({"kind": "header", "text": entry["name"]})
+                for chat in entry["chats"]:
+                    flat.append(chat)
+                total += len(entry["chats"])
+            self.flat = flat
+            run_on_ui_thread(self.refresh_fragment)
+            if total == 0 and rows and self._load_attempts < 6:
+                self._load_attempts += 1
+                self.logger.info("no dialogs yet, retry %s", self._load_attempts)
+                self.schedule_refresh(2000)
+            elif total > 0:
+                self._load_attempts = 0
+        except Exception:
+            self.logger.exception("rebuild snapshot failed")
+
+    def snapshot_account(self, account):
+        try:
+            mc = get_messages_controller(account)
+            if mc is None:
+                return None
+            name = self.account_display_name(account)
+            chats = []
+            dialogs = mc.getDialogs(0)
+            if dialogs is not None:
+                size = dialogs.size()
+                self.logger.info("snapshot account %s: %s dialogs", account, size)
+                if size == 0:
+                    try:
+                        mc.loadDialogs(0, 100, True)
+                    except Exception:
+                        try:
+                            mc.loadDialogs(0, 0, 100, True)
+                        except Exception:
+                            self.logger.info("loadDialogs nudge failed")
+                count = min(size, MAX_DIALOGS)
+                for i in range(count):
+                    row = self.snapshot_dialog(account, mc, dialogs.get(i))
+                    if row is not None:
+                        chats.append(row)
+            chats.sort(key=lambda r: (-1 if r.get("pinned") else 0, -r.get("last_date", 0)))
+            return {"name": name, "chats": chats}
+        except Exception:
+            self.logger.exception("snapshot account %s failed", account)
+            return None
+
+    def snapshot_dialog(self, account, mc, dialog):
+        try:
+            dialog_id = dialog.id
+            if dialog_id == 0:
+                return None
+            peer = dialog.peer
+            title = None
+            muted = False
+            if peer is not None:
+                if peer.user_id:
+                    user = mc.getUser(peer.user_id)
+                    if user is not None:
+                        title = safe_text(
+                            "%s %s" % (safe_text(user.first_name), safe_text(user.last_name))
+                        )
+                elif peer.channel_id:
+                    chat = mc.getChat(peer.channel_id)
+                    if chat is not None:
+                        title = safe_text(chat.title)
+                elif peer.chat_id:
+                    chat = mc.getChat(peer.chat_id)
+                    if chat is not None:
+                        title = safe_text(chat.title)
+            if not title:
+                try:
+                    if dialog_id > 0:
+                        user = mc.getUser(dialog_id)
+                        if user is not None:
+                            title = safe_text(
+                                "%s %s" % (safe_text(user.first_name), safe_text(user.last_name))
+                            )
+                    else:
+                        chat = mc.getChat(-dialog_id)
+                        if chat is not None:
+                            title = safe_text(chat.title)
+                except Exception:
+                    pass
+            if not title:
+                title = "Чат %s" % dialog_id
+            try:
+                ns = dialog.notify_settings
+                muted = ns is not None and ns.mute_until > int(time.time())
+            except Exception:
+                muted = False
+            last_date = int(dialog.last_message_date or 0)
+            return {
+                "kind": "chat",
+                "account": account,
+                "did": dialog_id,
+                "title": title,
+                "unread": int(dialog.unread_count or 0),
+                "pinned": bool(dialog.pinned),
+                "muted": muted,
+                "last_date": last_date,
+                "date_str": self.format_date(last_date),
+                "preview": self.fetch_preview(account, dialog) if self.show_preview() else "",
+            }
+        except Exception:
+            self.logger.exception("snapshot dialog failed")
+            return None
+
+    def format_date(self, date):
+        if date <= 0:
+            return ""
+        if LocaleController is not None:
+            try:
+                return safe_text(LocaleController.formatDateChat(date))
+            except Exception:
+                pass
+        try:
+            return time.strftime("%d.%m.%y %H:%M", time.localtime(date))
+        except Exception:
+            return ""
+
+    def fetch_preview(self, account, dialog):
+        mid = dialog.top_message
+        if not mid:
+            return ""
+        buf = None
+        try:
+            storage = get_messages_storage(account)
+            if storage is None:
+                return ""
+            db = storage.getDatabase()
+            if db is None:
+                return ""
+            for table in ("messages_v2", "messages"):
+                cursor = None
+                try:
+                    cursor = db.queryFinalRaw(
+                        "SELECT data FROM %s WHERE mid = %s LIMIT 1" % (table, mid), None
+                    )
+                    if cursor is not None and cursor.next():
+                        buf = cursor.bytebufferValue(0)
+                except Exception:
+                    buf = None
+                finally:
+                    if cursor is not None:
+                        try:
+                            cursor.dispose()
+                        except Exception:
+                            pass
+                if buf is not None:
+                    break
+            if buf is None:
+                return ""
+            deserialize = getattr(TLRPC.Message, "TLdeserialize", None)
+            if deserialize is None:
+                return ""
+            message = deserialize(buf, buf.readInt32(True), True)
+            if message is None:
+                return ""
+            return safe_text(message.message)[:120]
+        except Exception:
+            return ""
+        finally:
+            try:
+                if buf is not None:
+                    buf.reuse()
+            except Exception:
+                pass
+
+    def create_settings(self):
+        selected = get_selected_account()
+        others = [a for a in self.activated_accounts() if a != selected]
+        items = ["Все остальные аккаунты"]
+        for acc in others:
+            items.append(self.account_display_name(acc))
+        return [
+            Header("Синхронизация аккаунтов"),
+            Text(
+                "Открыть синхро-чаты",
+                subtext="Живой список чатов второго аккаунта",
+                on_click=lambda v: self.open_mirror_fragment(),
+            ),
+            Text(
+                "Обновить сейчас",
+                subtext="Пересобрать список вручную",
+                on_click=lambda v: self.schedule_refresh_now(),
+            ),
+            Text(
+                "Добавленные на главный экран",
+                subtext="Добавлено: %s · нажми, чтобы очистить" % len(self.pinned_chats()),
+                on_click=lambda v: self.clear_pinned_chats(),
+            ),
+            Selector(
+                key="mirror_mode",
+                text="Какой аккаунт зеркалировать",
+                default=0,
+                items=items,
+            ),
+            Switch(
+                key="auto_refresh",
+                text="Синхронизация в реальном времени",
+                subtext="Список обновляется сам при новых сообщениях",
+                default=True,
+            ),
+            Switch(
+                key="show_preview",
+                text="Превью последнего сообщения",
+                default=True,
+            ),
+            Switch(
+                key="notify_new",
+                text="Плашка при новых сообщениях",
+                subtext="Показывать bulletin, когда во втором аккаунте пришло сообщение",
+                default=False,
+            ),
+            Text(
+                "Диагностика аккаунтов",
+                subtext="Показать, какие аккаунты видит плагин (скопирует отчёт)",
+                on_click=lambda v: self.show_diagnostics(),
+            ),
+            Divider(
+                "Второй аккаунт должен быть добавлен в сам exteraGram: Настройки → Аккаунты → "
+                "Добавить аккаунт. Аккаунты из другого приложения или устройства плагин "
+                "увидеть не может — он работает только с сессиями внутри этого приложения."
+            ),
+            Divider(
+                "Быстрый доступ: три точки (⋮) на главном экране → «Синхро-чаты», либо удержание на ⋮. "
+                "Нажатие на чат переключает тебя на второй аккаунт и открывает чат. "
+                "При выходе из чата — автоматический возврат на прошлый аккаунт. "
+                "Основной аккаунт ничего не вступает и не отправляет."
+            ),
+            Divider(
+                "Кнопка «+» справа у каждого чата в синхро-списке добавляет его на главный экран: "
+                "справа появляется кружок-аватар. Тап по нему — авто-переключение аккаунта и открытие чата, "
+                "удержание — убрать с главного экрана."
+            ),
+        ]
+
+    def show_diagnostics(self):
+        self.logger.info("show_diagnostics called")
+        lines = []
+        try:
+            lines.append("getActivatedAccountsCount=%s" % UserConfig.getActivatedAccountsCount())
+        except Exception as e:
+            lines.append("getActivatedAccountsCount=ERROR:%s" % e)
+        lines.append("MAX_ACCOUNT_COUNT=%s" % getattr(UserConfig, "MAX_ACCOUNT_COUNT", "?"))
+        try:
+            lines.append("selected=%s" % get_selected_account())
+        except Exception as e:
+            lines.append("selected=ERROR:%s" % e)
+        for i in range(self.max_account_slots()):
+            try:
+                uc = UserConfig.getInstance(i)
+                if uc is None:
+                    lines.append("slot %s = None" % i)
+                    continue
+                activated = uc.isClientActivated()
+                name = self.account_display_name(i) if activated else "-"
+                lines.append("slot %s activated=%s name=%s" % (i, activated, name))
+            except Exception as e:
+                lines.append("slot %s ERROR:%s" % (i, e))
+        try:
+            lines.append("mirror=%s" % self.mirror_accounts())
+        except Exception as e:
+            lines.append("mirror=ERROR:%s" % e)
+        lines.append("version=%s" % __version__)
+        lines.append("menu_item_id=%s" % self._menu_item_id)
+        lines.append("drawer_item_id=%s" % self._drawer_item_id)
+        lines.append("long_press_hook=%s" % (self._menu_hook is not None))
+        lines.append("pinned=%s" % len(self.pinned_chats()))
+        lines.append("panel_attached=%s" % (self._panel is not None))
+        report = "\n".join(lines)
+        self.logger.info("diagnostics:\n%s", report)
+        copy_to_clipboard(report)
+        BulletinHelper.show_info("Отчёт в буфере обмена, вставь его в чат")
+
+    def schedule_refresh_now(self):
+        self.logger.info("schedule_refresh_now called")
+        self.schedule_refresh(0)
+        BulletinHelper.show_success("Обновляю список…")
+
+    def clear_pinned_chats(self):
+        self.save_pinned_chats([])
+        BulletinHelper.show_info("Список добавленных чатов очищен")
