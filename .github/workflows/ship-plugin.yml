@@ -1,0 +1,37 @@
+name: Ship plugin to Telegram
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  push:
+    paths:
+      - "account_chat_sync_v*.plugin"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "discover = вывести CHAT_ID в лог"
+        default: "ship"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  ship:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Discover chat id (optional)
+        if: ${{ github.event.inputs.mode == 'discover' }}
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: python3 bot/ship_plugin.py --discover-chat-id
+
+      - name: Send newest plugin
+        if: ${{ github.event.inputs.mode != 'discover' }}
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 bot/ship_plugin.py
