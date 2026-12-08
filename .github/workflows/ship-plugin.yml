@@ -1,15 +1,15 @@
 name: Ship plugin to Telegram
 
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   push:
     paths:
       - "account_chat_sync_v*.plugin"
+  schedule:
+    - cron: "0 * * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "discover = вывести CHAT_ID в лог"
+        description: "discover = вывод CHAT_ID в лог"
         default: "ship"
         required: false
 
