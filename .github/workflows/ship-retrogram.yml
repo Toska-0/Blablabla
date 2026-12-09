@@ -25,5 +25,5 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RETROGRAM_REPOSITORY: Toska-0/RetroGram
+          RETROGRAM_REPOSITORY: Toska-0/RetroGram-Another
         run: python3 bot/ship_retrogram.py

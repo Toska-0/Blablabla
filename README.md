@@ -10,7 +10,7 @@ Blablabla содержит только инструменты доставки.
 
 ## RetroGram APK
 
-Workflow **Ship verified RetroGram APK** проверяет GitHub Releases репозитория `Toska-0/RetroGram` каждые пять минут и отправляет новую стабильную версию в личный чат. Он также обрабатывает команды бота:
+Workflow **Ship verified RetroGram APK** проверяет GitHub Releases репозитория `Toska-0/RetroGram-Another` каждые пять минут и отправляет новую стабильную версию в личный чат. Он также обрабатывает команды бота:
 
 - `/start` — помощь.
 - `/latest` — скачать последний APK.

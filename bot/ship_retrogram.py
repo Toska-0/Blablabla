@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 API = "https://api.github.com"
 TG = "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"]
-REPO = os.environ.get("RETROGRAM_REPOSITORY", "Toska-0/RetroGram")
+REPO = os.environ.get("RETROGRAM_REPOSITORY", "Toska-0/RetroGram-Another")
 CHAT_ID = str(os.environ.get("CHAT_ID", ""))
 STATE_PATH = "apk_delivery_state.json"
 
