@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Release-only RetroGram APK delivery and private command handler.
+
+Required secrets in Blablabla: BOT_TOKEN and CHAT_ID. The workflow token only
+reads public RetroGram releases and writes this script's polling cursor.
+"""
+import hashlib
+import json
+import os
+import re
+import urllib.parse
+import urllib.request
+
+API = "https://api.github.com"
+TG = "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"]
+REPO = os.environ.get("RETROGRAM_REPOSITORY", "Toska-0/RetroGram")
+CHAT_ID = str(os.environ.get("CHAT_ID", ""))
+STATE_PATH = "apk_delivery_state.json"
+
+
+def request(url, data=None, headers=None, method="GET"):
+    req = urllib.request.Request(url, data=data, method=method)
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        return response.status, response.read()
+
+
+def gh_headers():
+    return {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + os.environ.get("GITHUB_TOKEN", "")}
+
+
+def telegram(method, fields=None, document=None):
+    if document is None:
+        _, body = request(TG + "/" + method, json.dumps(fields or {}).encode(), {"Content-Type": "application/json"}, "POST")
+    else:
+        boundary = "----RetroGram" + os.urandom(12).hex()
+        chunks = []
+        for key, value in fields.items():
+            chunks.extend([("--" + boundary + "\r\n").encode(), ('Content-Disposition: form-data; name="%s"\r\n\r\n' % key).encode(), str(value).encode(), b"\r\n"])
+        name, filename, data = document
+        chunks.extend([("--" + boundary + "\r\n").encode(), ('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' % (name, filename)).encode(), b"Content-Type: application/vnd.android.package-archive\r\n\r\n", data, b"\r\n", ("--" + boundary + "--\r\n").encode()])
+        _, body = request(TG + "/" + method, b"".join(chunks), {"Content-Type": "multipart/form-data; boundary=" + boundary}, "POST")
+    result = json.loads(body)
+    if not result.get("ok"):
+        raise RuntimeError("Telegram API rejected " + method + ": " + str(result))
+    return result.get("result")
+
+
+def send_message(chat_id, text):
+    telegram("sendMessage", {"chat_id": str(chat_id), "text": text[:4000], "disable_web_page_preview": True})
+
+
+def latest_release():
+    _, body = request(API + "/repos/" + REPO + "/releases/latest", headers=gh_headers())
+    release = json.loads(body)
+    if release.get("draft") or release.get("prerelease"):
+        raise RuntimeError("latest release is not a stable published release")
+    assets = {asset["name"]: asset for asset in release.get("assets", [])}
+    apk = assets.get("app-release.apk")
+    checksum = assets.get("app-release.apk.sha256")
+    if not apk or not checksum:
+        raise RuntimeError("release is missing the signed APK or SHA-256 asset")
+    return release, apk, checksum
+
+
+def verified_apk(apk, checksum):
+    _, expected_text = request(checksum["browser_download_url"], headers=gh_headers())
+    match = re.search(rb"\b([0-9a-fA-F]{64})\b", expected_text)
+    if not match:
+        raise RuntimeError("release checksum asset is malformed")
+    _, data = request(apk["browser_download_url"], headers=gh_headers())
+    actual = hashlib.sha256(data).hexdigest().encode()
+    if actual.lower() != match.group(1).lower():
+        raise RuntimeError("APK SHA-256 does not match the published checksum")
+    return data
+
+
+def release_caption(release):
+    version = release.get("tag_name", "unknown")
+    notes = release.get("body") or "No changelog provided."
+    return ("RetroGram " + version + "\n" + notes)[:900]
+
+
+def deliver(chat_id, release, apk, checksum):
+    data = verified_apk(apk, checksum)
+    telegram("sendDocument", {"chat_id": str(chat_id), "caption": release_caption(release)}, ("document", apk["name"], data))
+
+
+def load_state():
+    try:
+        _, body = request(API + "/repos/" + os.environ["GITHUB_REPOSITORY"] + "/contents/" + STATE_PATH, headers=gh_headers())
+        item = json.loads(body)
+        state = json.loads(__import__("base64").b64decode(item["content"]).decode())
+        return state, item["sha"]
+    except Exception:
+        return {}, ""
+
+
+def save_state(state, sha):
+    payload = {"message": "bot: update RetroGram delivery cursor", "content": __import__("base64").b64encode(json.dumps(state, sort_keys=True).encode()).decode()}
+    if sha:
+        payload["sha"] = sha
+    request(API + "/repos/" + os.environ["GITHUB_REPOSITORY"] + "/contents/" + STATE_PATH, json.dumps(payload).encode(), dict(gh_headers(), **{"Content-Type": "application/json"}), "PUT")
+
+
+def latest_build_text():
+    url = API + "/repos/" + REPO + "/actions/runs?per_page=1"
+    _, body = request(url, headers=gh_headers())
+    runs = json.loads(body).get("workflow_runs", [])
+    if not runs:
+        return "No RetroGram GitHub Actions build has run yet."
+    run = runs[0]
+    return "Latest RetroGram workflow: %s\nStatus: %s / %s\n%s" % (run.get("name", "build"), run.get("status", "unknown"), run.get("conclusion") or "running", run.get("html_url", ""))
+
+
+def handle_commands(state):
+    offset = int(state.get("update_offset", 0))
+    url = TG + "/getUpdates?" + urllib.parse.urlencode({"offset": offset, "timeout": 0, "allowed_updates": json.dumps(["message"])})
+    _, body = request(url)
+    updates = json.loads(body).get("result", [])
+    for update in updates:
+        state["update_offset"] = max(int(state.get("update_offset", 0)), int(update["update_id"]) + 1)
+        message = update.get("message", {})
+        chat = message.get("chat", {})
+        chat_id = str(chat.get("id", ""))
+        raw = (message.get("text") or "").strip()
+        command = raw.split()[0].split("@")[0].lower() if raw.startswith("/") else ""
+        if not command:
+            continue
+        if CHAT_ID and chat_id != CHAT_ID:
+            continue
+        if command == "/start":
+            send_message(chat_id, "RetroGram APK delivery. Commands: /latest, /build, /version, /changelog")
+        elif command == "/build":
+            send_message(chat_id, latest_build_text())
+        elif command in ("/latest", "/version", "/changelog"):
+            try:
+                release, apk, checksum = latest_release()
+                if command == "/latest":
+                    deliver(chat_id, release, apk, checksum)
+                elif command == "/version":
+                    send_message(chat_id, "Current RetroGram version: " + release.get("tag_name", "unknown"))
+                else:
+                    send_message(chat_id, release.get("body") or "No changelog provided.")
+            except Exception as error:
+                send_message(chat_id, "RetroGram release is not available: " + str(error))
+    return bool(updates)
+
+
+def main():
+    if not os.environ.get("BOT_TOKEN") or not CHAT_ID:
+        raise RuntimeError("Set BOT_TOKEN and CHAT_ID secrets in Blablabla Actions.")
+    state, sha = load_state()
+    dispatch_status = ""
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if event_path and os.path.exists(event_path):
+        with open(event_path, encoding="utf-8") as event_file:
+            event = json.load(event_file)
+        dispatch_status = str(event.get("client_payload", {}).get("status", ""))
+    if dispatch_status == "failure":
+        send_message(CHAT_ID, "RetroGram release build failed. Check the latest GitHub Actions run: https://github.com/" + REPO + "/actions")
+    handle_commands(state)
+    try:
+        release, apk, checksum = latest_release()
+        tag = release.get("tag_name", "")
+        if tag and tag != state.get("last_delivered_tag"):
+            deliver(CHAT_ID, release, apk, checksum)
+            state["last_delivered_tag"] = tag
+            print("Delivered verified RetroGram " + tag)
+    except Exception as error:
+        print("No deliverable RetroGram release: " + str(error))
+    save_state(state, sha)
+
+
+if __name__ == "__main__":
+    main()
