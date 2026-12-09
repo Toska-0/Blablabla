@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -16,12 +18,25 @@ CHAT_ID = str(os.environ.get("CHAT_ID", ""))
 STATE_PATH = "apk_delivery_state.json"
 
 
-def request(url, data=None, headers=None, method="GET"):
-    req = urllib.request.Request(url, data=data, method=method)
-    for key, value in (headers or {}).items():
-        req.add_header(key, value)
-    with urllib.request.urlopen(req, timeout=60) as response:
-        return response.status, response.read()
+def request(url, data=None, headers=None, method="GET", attempts=4):
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            req = urllib.request.Request(url, data=data, method=method)
+            for key, value in (headers or {}).items():
+                req.add_header(key, value)
+            with urllib.request.urlopen(req, timeout=120) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            if error.code < 500 and error.code != 429:
+                raise
+            last_error = error
+        except Exception as error:
+            last_error = error
+        if attempt < attempts:
+            print("Request to " + url.split("?")[0] + " failed (" + str(last_error) + "), retry " + str(attempt) + "/" + str(attempts - 1))
+            time.sleep(min(2 ** attempt, 10))
+    raise last_error
 
 
 def gh_headers():
@@ -162,6 +177,10 @@ def main():
             print("Delivered verified RetroGram " + tag)
     except Exception as error:
         print("No deliverable RetroGram release: " + str(error))
+        try:
+            send_message(CHAT_ID, "RetroGram delivery failed: " + str(error)[:500] + "\nI will retry automatically; you can also run the workflow again.")
+        except Exception as notify_error:
+            print("Could not send delivery failure notice: " + str(notify_error))
     save_state(state, sha)
 
 
