@@ -159,7 +159,7 @@ def main():
     if event_path and os.path.exists(event_path):
         with open(event_path, encoding="utf-8") as event_file:
             event = json.load(event_file)
-        payload = event.get("client_payload", {})
+        payload = event.get("client_payload") or {}
         status = str(payload.get("status", ""))
         if status:
             state["last_build_status"] = status
