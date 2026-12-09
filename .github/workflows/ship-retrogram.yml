@@ -1,0 +1,29 @@
+name: Ship verified RetroGram APK
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [retrogram_release]
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: retrogram-apk-delivery
+  cancel-in-progress: false
+
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Process commands and deliver verified release APK
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RETROGRAM_REPOSITORY: Toska-0/RetroGram
+        run: python3 bot/ship_retrogram.py
