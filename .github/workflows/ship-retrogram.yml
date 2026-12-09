@@ -1,4 +1,4 @@
-name: Ship verified RetroGram APK
+name: Ship verified BradarGram
 
 on:
   schedule:
@@ -25,5 +25,5 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RETROGRAM_REPOSITORY: Toska-0/RetroGram-Another
+          RETROGRAM_REPOSITORY: Toska-0/BradarGram
         run: python3 bot/ship_retrogram.py
